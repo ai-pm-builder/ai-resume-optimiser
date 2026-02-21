@@ -33,7 +33,7 @@ def extract_text_from_docx(file_bytes):
 
 class ResumeProcessor:
     def __init__(self, api_key: str):
-        self.llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash", google_api_key=api_key)
+        self.llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key=api_key)
 
     def extract_keywords(self, jd: str) -> Dict[str, int]:
         prompt = PromptTemplate(
