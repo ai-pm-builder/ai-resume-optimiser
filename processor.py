@@ -5,9 +5,8 @@ from typing import List, Dict
 import PyPDF2
 import docx
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain.prompts import PromptTemplate
-from langchain.chains import LLMChain
-from langchain.output_parsers import PydanticOutputParser
+from langchain_core.prompts import PromptTemplate
+from langchain_core.output_parsers import JsonOutputParser
 from pydantic import BaseModel, Field
 
 class KeywordAnalysis(BaseModel):
@@ -44,7 +43,11 @@ class ResumeProcessor:
         response = chain.invoke({"jd": jd})
         # Basic parsing of LLM response (cleaning markdown)
         content = response.content.replace('```json', '').replace('```', '').strip()
-        return json.loads(content)
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            # Fallback if LLM doesn't return clean JSON
+            return {"keywords_extraction_error": 0}
 
     def score_resume(self, jd_keywords: Dict[str, int], resume_text: str, project_texts: List[str]) -> Dict:
         combined_text = resume_text + "\n" + "\n".join(project_texts)
@@ -64,7 +67,10 @@ class ResumeProcessor:
         chain = prompt | self.llm
         response = chain.invoke({"keywords": keywords_str, "text": combined_text})
         content = response.content.replace('```json', '').replace('```', '').strip()
-        return json.loads(content)
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            return {"score": 0, "reasoning": "Error parsing LLM response"}
 
     def tailor_resume(self, resume_text: str, project_texts: List[str], jd: str, keywords: Dict[str, int]) -> str:
         combined_context = f"Original Resume:\n{resume_text}\n\nRelevant Project Info:\n" + "\n".join(project_texts)
