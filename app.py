@@ -112,22 +112,16 @@ def main():
                         st.text("Step 1: Analyzing Job Description...")
                         keywords = processor.extract_keywords(job_description)
                         
-                        # 4. Score Old Resume
-                        st.text("Step 2: Calculating Initial ATS Score...")
-                        old_score_data = processor.score_resume(keywords, resume_text, [])
+                        st.text("Step 2 & 3: Crafting and Validating Tailored Resume (This may take a few iterations)...")
+                        result = processor.optimize_resume(resume_text, project_texts, job_description, keywords)
                         
-                        # 5. Tailor Resume
-                        st.text("Step 3: Crafting Your Tailored Resume...")
-                        new_resume = processor.tailor_resume(resume_text, project_texts, job_description, keywords)
-                        
-                        # 6. Score New Resume
-                        st.text("Step 4: Final Validation...")
-                        new_score_data = processor.score_resume(keywords, new_resume, [])
+                        if result['iterations'] > 1:
+                            st.info(f"Refined {result['iterations']} times to improve the ATS score!")
 
                         st.session_state['processed_data'] = {
-                            'old_score': old_score_data['score'],
-                            'new_score': new_score_data['score'],
-                            'new_resume': new_resume,
+                            'old_score': result['old_score'],
+                            'new_score': result['new_score'],
+                            'new_resume': result['new_resume'],
                             'keywords': keywords
                         }
                         st.success("Optimization Complete!")
