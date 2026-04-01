@@ -1,5 +1,6 @@
 import io
 import json
+import re
 from typing import List, Dict, TypedDict, Any, Callable, Optional
 import PyPDF2
 import docx
@@ -29,6 +30,68 @@ def extract_text_from_docx(file_bytes):
     for para in doc.paragraphs:
         text += para.text + "\n"
     return text
+
+
+def parse_resume_markdown(markdown_text: str) -> Dict[str, Any]:
+    """Parse markdown resume content into resilient structured sections."""
+    lines = markdown_text.splitlines()
+    data: Dict[str, Any] = {
+        "name": "",
+        "contact": [],
+        "summary": [],
+        "experience": [],
+        "projects": [],
+        "skills": [],
+    }
+
+    section_aliases = {
+        "summary": "summary",
+        "professional summary": "summary",
+        "profile": "summary",
+        "experience": "experience",
+        "work experience": "experience",
+        "employment": "experience",
+        "projects": "projects",
+        "project experience": "projects",
+        "skills": "skills",
+        "technical skills": "skills",
+        "core skills": "skills",
+    }
+
+    current_section: Optional[str] = None
+    seen_heading = False
+
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+
+        heading_match = re.match(r"^#{1,6}\s*(.+?)\s*$", line)
+        if heading_match:
+            heading = heading_match.group(1).strip().lower().rstrip(":")
+            current_section = section_aliases.get(heading)
+            seen_heading = True
+            continue
+
+        if line.lower().startswith(("name:", "full name:")) and not data["name"]:
+            data["name"] = line.split(":", 1)[1].strip()
+            continue
+
+        if line.startswith("- ") and current_section:
+            data[current_section].append(line)
+            continue
+
+        if current_section:
+            data[current_section].append(line)
+            continue
+
+        # Pre-heading content handling: infer header/contact gracefully.
+        if not seen_heading and not data["name"] and len(line.split()) <= 8 and ":" not in line and not line.startswith("- "):
+            data["name"] = line
+        else:
+            data["contact"].append(line)
+
+    return data
 
 class ResumeProcessor:
     def __init__(self, api_key: str):
