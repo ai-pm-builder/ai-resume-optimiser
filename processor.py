@@ -1,7 +1,6 @@
-import os
 import io
 import json
-from typing import List, Dict, TypedDict, Any
+from typing import List, Dict, TypedDict, Any, Callable, Optional
 import PyPDF2
 import docx
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -283,7 +282,14 @@ Resume:
         response = chain.invoke({"keywords": keywords_str, "jd": jd, "context": combined_context, "feedback_prompt": feedback_prompt})
         return response.content
 
-    def optimize_resume(self, resume_text: str, project_texts: List[str], jd: str, keywords: Dict[str, int]) -> Dict:
+    def optimize_resume(
+        self,
+        resume_text: str,
+        project_texts: List[str],
+        jd: str,
+        keywords: Dict[str, int],
+        on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict:
         class State(TypedDict):
             resume_text: str
             project_texts: List[str]
@@ -302,9 +308,27 @@ Resume:
             max_iterations: int
             feedback: str
 
+        def emit_progress(event: Dict[str, Any]) -> None:
+            if not on_progress:
+                return
+            try:
+                on_progress(event)
+            except Exception:
+                # Keep optimization resilient if UI callback fails.
+                pass
+
         def extractor_node(state: State):
             jd_analysis = self.extract_jd_targets(state["jd"])
             initial_score = self.score_resume(state["keywords"], state["resume_text"], [])
+            emit_progress(
+                {
+                    "event": "step_complete",
+                    "step": "extractor",
+                    "iteration": state.get("iteration", 0) + 1,
+                    "max_iterations": state.get("max_iterations", 3),
+                    "message": "Analyzed job description targets.",
+                }
+            )
             return {"jd_analysis": jd_analysis, "old_score": initial_score.get("score", 0)}
 
         def matchmaker_node(state: State):
@@ -315,6 +339,16 @@ Resume:
                 state["jd"],
                 state["jd_analysis"],
                 state.get("feedback", ""),
+            )
+            emit_progress(
+                {
+                    "event": "step_complete",
+                    "step": "matchmaker",
+                    "iteration": state.get("iteration", 0) + 1,
+                    "max_iterations": state.get("max_iterations", 3),
+                    "message": "Optimized keyword alignment for this draft.",
+                    "feedback": state.get("feedback", ""),
+                }
             )
             return {"keyword_optimized_resume": keyword_optimized_resume}
 
@@ -332,6 +366,16 @@ Resume:
                 state.get("feedback", ""),
             )
             iteration = state.get("iteration", 0) + 1
+            emit_progress(
+                {
+                    "event": "step_complete",
+                    "step": "stylist",
+                    "iteration": iteration,
+                    "max_iterations": state.get("max_iterations", 3),
+                    "message": "Improved readability and professional tone.",
+                    "feedback": state.get("feedback", ""),
+                }
+            )
             return {"styled_resume": styled_resume, "final_resume": styled_resume, "iteration": iteration}
 
         def orchestrator_node(state: State):
@@ -349,6 +393,18 @@ Resume:
             route = evaluation.get("route_decision", "keywords_missing")
             if scores["overall"] >= 90:
                 route = "end"
+            emit_progress(
+                {
+                    "event": "step_complete",
+                    "step": "orchestrator",
+                    "iteration": state.get("iteration", 0),
+                    "max_iterations": state.get("max_iterations", 3),
+                    "route_decision": route,
+                    "scores": scores,
+                    "message": "Evaluated draft and selected next route.",
+                    "feedback": evaluation.get("feedback", ""),
+                }
+            )
             return {
                 "orchestrator_scores": scores,
                 "route_decision": route,
@@ -406,6 +462,17 @@ Resume:
         }
         
         result = app.invoke(initial_state)
+        emit_progress(
+            {
+                "event": "workflow_complete",
+                "step": "complete",
+                "iteration": result.get("iteration", 0),
+                "max_iterations": initial_state["max_iterations"],
+                "route_decision": result.get("route_decision", "end"),
+                "message": "Resume optimization complete.",
+                "new_score": result.get("new_score", 0),
+            }
+        )
         
         return {
             "old_score": result["old_score"],
