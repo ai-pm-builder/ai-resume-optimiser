@@ -35,6 +35,20 @@ class ResumeProcessor:
     def __init__(self, api_key: str):
         self.llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key=api_key)
 
+    def _parse_json_response(self, content: str, fallback: Dict[str, Any]) -> Dict[str, Any]:
+        cleaned = content.replace("```json", "").replace("```", "").strip()
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start != -1 and end != -1 and end > start:
+                try:
+                    return json.loads(cleaned[start:end + 1])
+                except json.JSONDecodeError:
+                    return fallback
+            return fallback
+
     def extract_keywords(self, jd: str) -> Dict[str, int]:
         prompt = PromptTemplate(
             template="Extract the most important technical and soft skill keywords from the following job description. Count their frequency based on relevance and mention. Return ONLY a JSON object like {{'keyword': frequency}}.\n\nJob Description: {jd}",
@@ -67,11 +81,185 @@ class ResumeProcessor:
         )
         chain = prompt | self.llm
         response = chain.invoke({"keywords": keywords_str, "text": combined_text})
-        content = response.content.replace('```json', '').replace('```', '').strip()
-        try:
-            return json.loads(content)
-        except json.JSONDecodeError:
-            return {"score": 0, "reasoning": "Error parsing LLM response"}
+        return self._parse_json_response(response.content, {"score": 0, "reasoning": "Error parsing LLM response"})
+
+    def extract_jd_targets(self, jd: str) -> Dict[str, List[str]]:
+        prompt = PromptTemplate(
+            template="""You are the Extractor agent in a resume optimization pipeline.
+Analyze the job description and return STRICT JSON with this exact schema:
+{{
+  "must_have_skills": ["..."],
+  "soft_skills": ["..."],
+  "action_verbs": ["..."]
+}}
+Rules:
+- Include only high-signal items from the JD.
+- Keep each item concise and deduplicated.
+- Return JSON only.
+
+Job Description:
+{jd}""",
+            input_variables=["jd"]
+        )
+        chain = prompt | self.llm
+        response = chain.invoke({"jd": jd})
+        fallback = {"must_have_skills": [], "soft_skills": [], "action_verbs": []}
+        data = self._parse_json_response(response.content, fallback)
+        return {
+            "must_have_skills": data.get("must_have_skills", []),
+            "soft_skills": data.get("soft_skills", []),
+            "action_verbs": data.get("action_verbs", []),
+        }
+
+    def run_matchmaker(
+        self,
+        resume_text: str,
+        project_texts: List[str],
+        jd: str,
+        jd_analysis: Dict[str, List[str]],
+        feedback: str = "",
+    ) -> str:
+        combined_context = f"Current Resume:\n{resume_text}\n\nRelevant Project Info:\n" + "\n".join(project_texts)
+        must_have = ", ".join(jd_analysis.get("must_have_skills", []))
+        soft = ", ".join(jd_analysis.get("soft_skills", []))
+        verbs = ", ".join(jd_analysis.get("action_verbs", []))
+        feedback_prompt = f"\nFeedback: {feedback}" if feedback else ""
+
+        prompt = PromptTemplate(
+            template="""You are the Matchmaker agent.
+Rewrite the resume to maximize keyword alignment with the JD while staying truthful.
+
+Must-have keywords to include explicitly: {must_have}
+Soft skills to reflect naturally: {soft}
+Action verbs to prefer where appropriate: {verbs}
+Job Description: {jd}
+Source Material: {context}
+{feedback_prompt}
+
+Rules:
+- Prioritize exact inclusion of must-have keywords.
+- Keep claims grounded in provided source material.
+- Output clean markdown resume with sections: Summary, Experience, Projects, Skills.
+- Return only the resume markdown.
+""",
+            input_variables=["must_have", "soft", "verbs", "jd", "context", "feedback_prompt"]
+        )
+        chain = prompt | self.llm
+        response = chain.invoke(
+            {
+                "must_have": must_have,
+                "soft": soft,
+                "verbs": verbs,
+                "jd": jd,
+                "context": combined_context,
+                "feedback_prompt": feedback_prompt,
+            }
+        )
+        return response.content
+
+    def run_stylist(
+        self,
+        keyword_optimized_resume: str,
+        jd_analysis: Dict[str, List[str]],
+        feedback: str = "",
+    ) -> str:
+        must_have = jd_analysis.get("must_have_skills", [])
+        keywords_guardrail = "\n".join([f"- {k}" for k in must_have])
+        feedback_prompt = f"\nFeedback: {feedback}" if feedback else ""
+        prompt = PromptTemplate(
+            template="""You are the Stylist agent.
+Improve readability, confidence, and professional tone while preserving ATS strength.
+
+Resume draft:
+{resume}
+
+Keywords that MUST remain present (do not remove):
+{keywords_guardrail}
+{feedback_prompt}
+
+Rules:
+- Never remove any listed must-have keyword.
+- Improve flow, clarity, and concision.
+- Keep factual content consistent.
+- Return only polished markdown resume.
+""",
+            input_variables=["resume", "keywords_guardrail", "feedback_prompt"]
+        )
+        chain = prompt | self.llm
+        response = chain.invoke(
+            {
+                "resume": keyword_optimized_resume,
+                "keywords_guardrail": keywords_guardrail,
+                "feedback_prompt": feedback_prompt,
+            }
+        )
+        return response.content
+
+    def evaluate_with_orchestrator(
+        self,
+        jd: str,
+        jd_analysis: Dict[str, List[str]],
+        styled_resume: str,
+    ) -> Dict[str, Any]:
+        prompt = PromptTemplate(
+            template="""You are the Orchestrator agent for resume quality control.
+Evaluate the resume against the JD and return STRICT JSON:
+{{
+  "keyword_density": 0,
+  "readability": 0,
+  "ats_score": 0,
+  "overall": 0,
+  "route_decision": "end|keywords_missing|readability_low",
+  "feedback": "short actionable guidance"
+}}
+
+Scoring:
+- keyword_density: keyword retention/presence from must-have skills.
+- readability: clarity, professionalism, natural tone.
+- ats_score: machine-scannable structure and ATS friendliness.
+- overall: overall quality 0-100.
+
+Routing rules:
+- route_decision = "end" when overall >= 90 and no major gaps.
+- route_decision = "keywords_missing" when keyword coverage/density is the main issue.
+- route_decision = "readability_low" when tone/readability is the main issue.
+
+Job Description:
+{jd}
+
+Must-have skills:
+{must_have}
+
+Resume:
+{resume}
+""",
+            input_variables=["jd", "must_have", "resume"]
+        )
+        chain = prompt | self.llm
+        response = chain.invoke(
+            {
+                "jd": jd,
+                "must_have": ", ".join(jd_analysis.get("must_have_skills", [])),
+                "resume": styled_resume,
+            }
+        )
+        fallback = {
+            "keyword_density": 0,
+            "readability": 0,
+            "ats_score": 0,
+            "overall": 0,
+            "route_decision": "keywords_missing",
+            "feedback": "Evaluation parsing failed. Improve keyword coverage and readability.",
+        }
+        data = self._parse_json_response(response.content, fallback)
+        return {
+            "keyword_density": int(data.get("keyword_density", 0)),
+            "readability": int(data.get("readability", 0)),
+            "ats_score": int(data.get("ats_score", 0)),
+            "overall": int(data.get("overall", 0)),
+            "route_decision": data.get("route_decision", "keywords_missing"),
+            "feedback": data.get("feedback", ""),
+        }
 
     def tailor_resume(self, resume_text: str, project_texts: List[str], jd: str, keywords: Dict[str, int], feedback: str = "") -> str:
         combined_context = f"Original Resume:\n{resume_text}\n\nRelevant Project Info:\n" + "\n".join(project_texts)
@@ -101,49 +289,100 @@ class ResumeProcessor:
             project_texts: List[str]
             jd: str
             keywords: Dict[str, int]
+            jd_analysis: Dict[str, List[str]]
+            keyword_optimized_resume: str
+            styled_resume: str
+            final_resume: str
+            orchestrator_scores: Dict[str, int]
+            route_decision: str
             old_score: int
             new_resume: str
             new_score: int
             iteration: int
             max_iterations: int
             feedback: str
-        
-        def calculate_initial_score(state: State):
-            score_data = self.score_resume(state["keywords"], state["resume_text"], [])
-            return {"old_score": score_data.get("score", 0)}
-        
-        def tailor_node(state: State):
-            current_resume = state.get("new_resume") or state.get("resume_text", "")
-            feedback = state.get("feedback", "")
-            new_resume = self.tailor_resume(current_resume, state["project_texts"], state["jd"], state["keywords"], feedback)
+
+        def extractor_node(state: State):
+            jd_analysis = self.extract_jd_targets(state["jd"])
+            initial_score = self.score_resume(state["keywords"], state["resume_text"], [])
+            return {"jd_analysis": jd_analysis, "old_score": initial_score.get("score", 0)}
+
+        def matchmaker_node(state: State):
+            base_resume = state.get("final_resume") or state.get("styled_resume") or state.get("resume_text", "")
+            keyword_optimized_resume = self.run_matchmaker(
+                base_resume,
+                state["project_texts"],
+                state["jd"],
+                state["jd_analysis"],
+                state.get("feedback", ""),
+            )
+            return {"keyword_optimized_resume": keyword_optimized_resume}
+
+        def stylist_node(state: State):
+            # On readability retries, continue polishing the latest styled draft.
+            base_resume = (
+                state.get("final_resume")
+                or state.get("styled_resume")
+                or state.get("keyword_optimized_resume")
+                or state.get("resume_text", "")
+            )
+            styled_resume = self.run_stylist(
+                base_resume,
+                state["jd_analysis"],
+                state.get("feedback", ""),
+            )
             iteration = state.get("iteration", 0) + 1
-            return {"new_resume": new_resume, "iteration": iteration}
-        
-        def score_node(state: State):
-            score_data = self.score_resume(state["keywords"], state["new_resume"], [])
-            new_score = score_data.get("score", 0)
-            reasoning = score_data.get("reasoning", "")
-            feedback = f"Your last attempt scored {new_score}. Reasoning: {reasoning}. Please improve it to beat the old score of {state['old_score']}."
-            return {"new_score": new_score, "feedback": feedback}
-            
-        def should_continue(state: State):
-            # End if new score > old score and it's a decent score
-            if state["new_score"] > state["old_score"]:
+            return {"styled_resume": styled_resume, "final_resume": styled_resume, "iteration": iteration}
+
+        def orchestrator_node(state: State):
+            evaluation = self.evaluate_with_orchestrator(
+                state["jd"],
+                state["jd_analysis"],
+                state.get("styled_resume") or state.get("resume_text", ""),
+            )
+            scores = {
+                "keyword_density": evaluation.get("keyword_density", 0),
+                "readability": evaluation.get("readability", 0),
+                "ats_score": evaluation.get("ats_score", 0),
+                "overall": evaluation.get("overall", 0),
+            }
+            route = evaluation.get("route_decision", "keywords_missing")
+            if scores["overall"] >= 90:
+                route = "end"
+            return {
+                "orchestrator_scores": scores,
+                "route_decision": route,
+                "feedback": evaluation.get("feedback", ""),
+                "new_score": scores["overall"],
+                "new_resume": state.get("final_resume") or state.get("styled_resume") or state.get("resume_text", ""),
+            }
+
+        def route_from_orchestrator(state: State):
+            if state.get("iteration", 0) >= state.get("max_iterations", 3):
                 return END
-            if state["iteration"] >= state["max_iterations"]:
+            route = state.get("route_decision", "keywords_missing")
+            if route == "end":
                 return END
-            return "tailor"
+            if route == "readability_low":
+                return "stylist"
+            return "matchmaker"
 
         workflow = StateGraph(State)
-        
-        workflow.add_node("calculate_initial", calculate_initial_score)
-        workflow.add_node("tailor", tailor_node)
-        workflow.add_node("score", score_node)
-        
-        workflow.add_edge(START, "calculate_initial")
-        workflow.add_edge("calculate_initial", "tailor")
-        workflow.add_edge("tailor", "score")
-        workflow.add_conditional_edges("score", should_continue, {END: END, "tailor": "tailor"})
+
+        workflow.add_node("extractor_node", extractor_node)
+        workflow.add_node("matchmaker_node", matchmaker_node)
+        workflow.add_node("stylist_node", stylist_node)
+        workflow.add_node("orchestrator_node", orchestrator_node)
+
+        workflow.add_edge(START, "extractor_node")
+        workflow.add_edge("extractor_node", "matchmaker_node")
+        workflow.add_edge("matchmaker_node", "stylist_node")
+        workflow.add_edge("stylist_node", "orchestrator_node")
+        workflow.add_conditional_edges(
+            "orchestrator_node",
+            route_from_orchestrator,
+            {END: END, "matchmaker": "matchmaker_node", "stylist": "stylist_node"},
+        )
         
         app = workflow.compile()
         
@@ -152,6 +391,12 @@ class ResumeProcessor:
             "project_texts": project_texts,
             "jd": jd,
             "keywords": keywords,
+            "jd_analysis": {"must_have_skills": [], "soft_skills": [], "action_verbs": []},
+            "keyword_optimized_resume": "",
+            "styled_resume": "",
+            "final_resume": "",
+            "orchestrator_scores": {"keyword_density": 0, "readability": 0, "ats_score": 0, "overall": 0},
+            "route_decision": "",
             "old_score": 0,
             "new_resume": "",
             "new_score": 0,
@@ -165,6 +410,6 @@ class ResumeProcessor:
         return {
             "old_score": result["old_score"],
             "new_score": result["new_score"],
-            "new_resume": result["new_resume"],
+            "new_resume": result.get("final_resume") or result["new_resume"],
             "iterations": result["iteration"]
         }
