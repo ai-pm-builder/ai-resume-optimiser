@@ -1,5 +1,7 @@
 import streamlit as st
 import os
+import time
+from typing import Optional
 from dotenv import load_dotenv
 
 # Load environment variables
@@ -79,6 +81,19 @@ def main():
 
     with col2:
         st.header("📊 Results")
+        step_durations = {
+            "extractor": 6,
+            "matchmaker": 14,
+            "stylist": 10,
+            "orchestrator": 6,
+        }
+        step_labels = {
+            "extractor": "Analyzing job description",
+            "matchmaker": "Aligning resume with keywords",
+            "stylist": "Improving readability and tone",
+            "orchestrator": "Evaluating ATS quality and routing",
+            "complete": "Finalizing optimized resume",
+        }
         if not (job_description and resume_file):
             st.warning("Please provide a Job Description and your Resume to begin.")
             st.info("Once processed, your results will appear here.")
@@ -86,47 +101,154 @@ def main():
             st.error("Please enter your Gemini API Key in the sidebar.")
         else:
             if st.button("🚀 Optimize My Resume"):
-                with st.spinner("Processing..."):
-                    try:
-                        processor = ResumeProcessor(api_key)
-                        
-                        # 1. Parse Resume
-                        resume_bytes = resume_file.read()
-                        if resume_file.name.endswith('.pdf'):
-                            resume_text = extract_text_from_pdf(resume_bytes)
+                status_placeholder = st.empty()
+                eta_placeholder = st.empty()
+                progress_bar = st.progress(0)
+                log_expander = st.expander("Workflow progress log", expanded=False)
+                log_placeholder = log_expander.empty()
+                progress_logs = []
+                workflow_started_at = time.time()
+
+                def format_eta(seconds_remaining: float) -> str:
+                    return f"Estimated time remaining: ~{max(0, int(seconds_remaining))}s"
+
+                def compute_remaining_eta(
+                    iteration: int,
+                    step: str,
+                    route_decision: Optional[str],
+                    max_iterations: int,
+                ) -> int:
+                    current_iter = max(1, iteration)
+                    per_iteration = (
+                        step_durations["matchmaker"]
+                        + step_durations["stylist"]
+                        + step_durations["orchestrator"]
+                    )
+                    completed_in_current = 0
+                    if step == "matchmaker":
+                        completed_in_current = step_durations["matchmaker"]
+                    elif step == "stylist":
+                        completed_in_current = step_durations["matchmaker"] + step_durations["stylist"]
+                    elif step == "orchestrator":
+                        completed_in_current = per_iteration
+
+                    extractor_budget = step_durations["extractor"]
+                    completed_budget = extractor_budget + ((current_iter - 1) * per_iteration) + completed_in_current
+
+                    if route_decision == "end" or step == "complete":
+                        total_budget = completed_budget
+                    else:
+                        remaining_iterations = max(0, max_iterations - current_iter)
+                        next_leg = 0
+                        if step == "extractor":
+                            next_leg = per_iteration
+                        elif step == "orchestrator" and route_decision == "readability_low":
+                            next_leg = step_durations["stylist"] + step_durations["orchestrator"]
+                        elif step == "orchestrator":
+                            next_leg = per_iteration
+                        total_budget = completed_budget + next_leg + (remaining_iterations * per_iteration)
+
+                    elapsed = int(time.time() - workflow_started_at)
+                    return max(0, total_budget - elapsed)
+
+                status_placeholder.info("Step 1: Analyzing job description...")
+                eta_placeholder.caption(format_eta(step_durations["extractor"] + 30))
+
+                try:
+                    processor = ResumeProcessor(api_key)
+
+                    # 1. Parse Resume
+                    resume_bytes = resume_file.read()
+                    if resume_file.name.endswith('.pdf'):
+                        resume_text = extract_text_from_pdf(resume_bytes)
+                    else:
+                        resume_text = extract_text_from_docx(resume_bytes)
+
+                    # 2. Parse Projects
+                    project_texts = []
+                    for pf in project_files:
+                        pf_bytes = pf.read()
+                        if pf.name.endswith('.pdf'):
+                            project_texts.append(extract_text_from_pdf(pf_bytes))
+                        elif pf.name.endswith('.docx'):
+                            project_texts.append(extract_text_from_docx(pf_bytes))
                         else:
-                            resume_text = extract_text_from_docx(resume_bytes)
-                        
-                        # 2. Parse Projects
-                        project_texts = []
-                        for pf in project_files:
-                            pf_bytes = pf.read()
-                            if pf.name.endswith('.pdf'):
-                                project_texts.append(extract_text_from_pdf(pf_bytes))
-                            elif pf.name.endswith('.docx'):
-                                project_texts.append(extract_text_from_docx(pf_bytes))
-                            else:
-                                project_texts.append(pf_bytes.decode('utf-8'))
+                            project_texts.append(pf_bytes.decode('utf-8'))
 
-                        # 3. Extract Keywords
-                        st.text("Step 1: Analyzing Job Description...")
-                        keywords = processor.extract_keywords(job_description)
-                        
-                        st.text("Step 2 & 3: Crafting and Validating Tailored Resume (This may take a few iterations)...")
-                        result = processor.optimize_resume(resume_text, project_texts, job_description, keywords)
-                        
-                        if result['iterations'] > 1:
-                            st.info(f"Refined {result['iterations']} times to improve the ATS score!")
+                    # 3. Extract Keywords
+                    keywords = processor.extract_keywords(job_description)
+                    progress_bar.progress(10)
+                    status_placeholder.info("Step 2: Building tailored resume draft...")
 
-                        st.session_state['processed_data'] = {
-                            'old_score': result['old_score'],
-                            'new_score': result['new_score'],
-                            'new_resume': result['new_resume'],
-                            'keywords': keywords
-                        }
-                        st.success("Optimization Complete!")
-                    except Exception as e:
-                        st.error(f"An error occurred: {str(e)}")
+                    def on_progress(event):
+                        step = event.get("step", "")
+                        iteration = event.get("iteration", 1)
+                        max_iterations = event.get("max_iterations", 3)
+                        route_decision = event.get("route_decision")
+
+                        label = step_labels.get(step, "Running optimization workflow")
+                        if step == "orchestrator":
+                            if route_decision == "readability_low":
+                                label = f"Iteration {iteration}: Improving readability (Stylist)"
+                            elif route_decision == "keywords_missing":
+                                label = f"Iteration {iteration}: Reinforcing keyword coverage (Matchmaker)"
+                            elif route_decision == "end":
+                                label = f"Iteration {iteration}: Quality threshold met"
+                        elif step in {"matchmaker", "stylist"}:
+                            label = f"Iteration {iteration}: {label}"
+
+                        base_units = 1 + ((max(1, iteration) - 1) * 3)
+                        if step == "matchmaker":
+                            progress_units = base_units + 1
+                        elif step == "stylist":
+                            progress_units = base_units + 2
+                        elif step == "orchestrator":
+                            progress_units = base_units + 3
+                        elif step == "complete":
+                            progress_units = 12
+                        else:
+                            progress_units = 1
+
+                        percent = min(99, int((progress_units / 12) * 100))
+                        if step == "complete":
+                            percent = 100
+                        progress_bar.progress(percent)
+
+                        eta_seconds = compute_remaining_eta(iteration, step, route_decision, max_iterations)
+                        status_placeholder.info(label)
+                        eta_placeholder.caption(format_eta(eta_seconds))
+
+                        log_line = f"- {label}"
+                        scores = event.get("scores", {})
+                        if scores:
+                            log_line += f" | overall={scores.get('overall', 0)}"
+                        progress_logs.append(log_line)
+                        log_placeholder.markdown("\n".join(progress_logs[-12:]))
+
+                    result = processor.optimize_resume(
+                        resume_text,
+                        project_texts,
+                        job_description,
+                        keywords,
+                        on_progress=on_progress,
+                    )
+
+                    progress_bar.progress(100)
+                    status_placeholder.success("Optimization complete.")
+                    eta_placeholder.caption("Estimated time remaining: ~0s")
+
+                    if result['iterations'] > 1:
+                        st.info(f"Refined {result['iterations']} times to improve the ATS score!")
+
+                    st.session_state['processed_data'] = {
+                        'old_score': result['old_score'],
+                        'new_score': result['new_score'],
+                        'new_resume': result['new_resume'],
+                        'keywords': keywords
+                    }
+                    st.success("Optimization Complete!")
+                except Exception as e:
+                    st.error(f"An error occurred: {str(e)}")
 
         if 'processed_data' in st.session_state:
             data = st.session_state['processed_data']
