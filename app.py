@@ -1,6 +1,7 @@
 import streamlit as st
 import os
 import time
+import re
 from typing import Optional
 from dotenv import load_dotenv
 
@@ -55,7 +56,52 @@ st.markdown("""
     </style>
     """, unsafe_allow_html=True)
 
-from processor import ResumeProcessor, extract_text_from_pdf, extract_text_from_docx
+import processor
+from pdf_renderer import render_resume_pdf
+
+ResumeProcessor = processor.ResumeProcessor
+extract_text_from_pdf = processor.extract_text_from_pdf
+extract_text_from_docx = processor.extract_text_from_docx
+
+
+def _fallback_parse_resume_markdown(markdown_text: str):
+    lines = markdown_text.splitlines()
+    data = {
+        "name": "",
+        "contact": [],
+        "summary": [],
+        "experience": [],
+        "projects": [],
+        "skills": [],
+    }
+    aliases = {
+        "summary": "summary",
+        "professional summary": "summary",
+        "profile": "summary",
+        "experience": "experience",
+        "work experience": "experience",
+        "projects": "projects",
+        "skills": "skills",
+        "technical skills": "skills",
+    }
+    section = None
+    seen_heading = False
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        heading_match = re.match(r"^#{1,6}\s*(.+?)\s*$", line)
+        if heading_match:
+            section = aliases.get(heading_match.group(1).strip().lower().rstrip(":"))
+            seen_heading = True
+            continue
+        if section:
+            data[section].append(line)
+        elif not seen_heading and not data["name"] and len(line.split()) <= 8 and ":" not in line:
+            data["name"] = line
+        else:
+            data["contact"].append(line)
+    return data
 
 def main():
     st.markdown('<div class="header-text">ResumeAI Optimizer</div>', unsafe_allow_html=True)
@@ -244,7 +290,12 @@ def main():
                         'old_score': result['old_score'],
                         'new_score': result['new_score'],
                         'new_resume': result['new_resume'],
-                        'keywords': keywords
+                        'keywords': keywords,
+                        'pdf_bytes': render_resume_pdf(
+                            getattr(processor, "parse_resume_markdown", _fallback_parse_resume_markdown)(
+                                result['new_resume']
+                            )
+                        ),
                     }
                     st.success("Optimization Complete!")
                 except Exception as e:
@@ -268,10 +319,10 @@ def main():
             st.markdown(data['new_resume'])
             
             st.download_button(
-                label="📥 Download Tailored Resume",
-                data=data['new_resume'],
-                file_name="optimized_resume.md",
-                mime="text/markdown"
+                label="📥 Download Tailored Resume (PDF)",
+                data=data['pdf_bytes'],
+                file_name="optimized_resume.pdf",
+                mime="application/pdf"
             )
 
 
